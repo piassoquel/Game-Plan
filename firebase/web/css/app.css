@@ -791,3 +791,8 @@ body{background:var(--gp-bg);color:var(--gp-text)}
 
 /* --- Manager: remove an item from an open job ---------------------------------- */
 .remove-item-link{display:block;margin:-4px 0 12px auto;padding:6px 4px;background:none;border:0;color:#f87171;font-size:13px;font-weight:700;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+
+/* --- Manager: change / remove item links --------------------------------------- */
+.item-admin-links{display:flex;justify-content:flex-end;gap:16px;margin:-4px 0 12px}
+.item-admin-links .remove-item-link,.item-admin-links .change-item-link{margin:0;padding:6px 4px;background:none;border:0;font-size:13px;font-weight:700;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.item-admin-links .change-item-link{color:var(--gp-blue)}

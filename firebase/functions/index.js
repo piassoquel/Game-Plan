@@ -569,6 +569,149 @@ const VALID_NEXT = {
   cancelled: [],
 };
 
+// ------------------------------------------------------------- changeJobItem
+// Manager/Admin: correct an item on an open job — its equipment type, whether it
+// is New or Used, and/or its quantity. Delivery vs pickup is not changeable here
+// (remove the item and use Add Pickup instead).
+//   * Changing type or New/Used wipes the model/brand/photo (they no longer
+//     apply), resets the build flag, and sends the job back to "details needed".
+//   * The whole job is re-quoted through the single pricing engine.
+//   * `preview: true` returns the new quote without saving.
+export const changeJobItem = onCall(async (request) => {
+  const d = db();
+  const data = request.data || {};
+  const now = Timestamp.now();
+  const actor = await resolveActor(request, { pinToken: data.pinToken });
+  requirePermission(actor, "canApproveSchedule", "A manager must change items on a job.");
+
+  const jobId = str(data.jobId);
+  const lineId = str(data.jobEquipmentId);
+  const changes = data.changes || {};
+  if (!jobId || !lineId) throw new HttpsError("invalid-argument", "jobId and jobEquipmentId are required.");
+
+  const jobRef = d.doc(`gpJobs/${jobId}`);
+  const [jobSnap, eqSnap] = await Promise.all([jobRef.get(), d.collection(`gpJobs/${jobId}/equipment`).get()]);
+  if (!jobSnap.exists) throw new HttpsError("not-found", "Job not found.");
+  const job = jobSnap.data();
+  if (!["unscheduled", "scheduled"].includes(job.status)) {
+    throw new HttpsError("failed-precondition", "Items can only be changed on a job that is still open.");
+  }
+  const active = eqSnap.docs.filter((x) => x.data().active !== false);
+  const targetDoc = active.find((x) => x.id === lineId);
+  if (!targetDoc) throw new HttpsError("not-found", "That item is not on this job.");
+  const line = targetDoc.data();
+
+  const [etSnap, acSnap, priceSnap, jobAccSnap] = await Promise.all([
+    d.collection("gpEquipmentTypes").get(),
+    d.collection("gpAccessConditions").get(),
+    d.doc("gpConfig/pricing").get(),
+    d.collection(`gpJobs/${jobId}/access`).get(),
+  ]);
+  const equipmentTypes = Object.fromEntries(etSnap.docs.map((x) => [x.id, x.data()]));
+  const accessConditions = Object.fromEntries(acSnap.docs.map((x) => [x.id, x.data()]));
+  const settings = priceSnap.exists ? priceSnap.data() : {};
+
+  const pickupOnly = line.pickupRequired === true && line.deliveryRequired === false;
+  const newType = str(changes.equipmentTypeId) || line.equipmentTypeId;
+  if (!equipmentTypes[newType]) throw new HttpsError("invalid-argument", "Choose a valid equipment type.");
+  const oldCond = String(line.condition || "used").toLowerCase() === "new" ? "new" : "used";
+  // Pickup items are always used (they are the customer's existing equipment).
+  const newCond = pickupOnly ? "used"
+    : changes.condition ? (String(changes.condition).toLowerCase() === "new" ? "new" : "used") : oldCond;
+  const oldQty = Math.max(1, num(line.quantity) || 1);
+  const newQty = changes.quantity === undefined ? oldQty : Math.min(20, Math.max(1, Math.round(num(changes.quantity)) || 1));
+
+  const identityChanged = newType !== line.equipmentTypeId || newCond !== oldCond;
+  if (!identityChanged && newQty === oldQty) throw new HttpsError("invalid-argument", "Nothing was changed.");
+
+  const buildRequired = identityChanged ? (!pickupOnly && newCond === "new") : line.buildRequired === true;
+  const buildComplete = identityChanged ? !buildRequired : line.buildComplete === true;
+  const lineUpdate = {
+    equipmentTypeId: newType, condition: newCond, quantity: newQty,
+    buildRequired, buildComplete,
+    minimumCrewSize: num((equipmentTypes[newType] || {}).defaultCrewSize) || 1,
+    updatedBy: actorLabel(actor), updatedAt: now,
+  };
+  if (identityChanged) {
+    Object.assign(lineUpdate, {
+      brand: "", model: "", productId: null, imageUrl: "", description: "", itemDescription: "",
+      buildCompletedBy: "", buildCompletedAt: null,
+    });
+  }
+
+  // Re-quote with this one line replaced.
+  const lines = active.map((x) => (x.id === lineId ? { ...x.data(), ...lineUpdate } : x.data()));
+  const equipment = lines.map((r) => ({
+    equipmentTypeId: r.equipmentTypeId,
+    condition: r.condition || "used",
+    quantity: Math.max(1, num(r.quantity) || 1),
+    deliveryRequired: r.deliveryRequired !== false,
+    pickupRequired: r.pickupRequired === true,
+    fulfillmentConditionId: r.buildRequired === true || String(r.condition) !== "new" ? "NIB" : "ASSEMBLED",
+  }));
+  const hasPickup = equipment.some((e) => e.pickupRequired);
+  const pickupType = hasPickup ? (str(job.pickupType) || null) : null;
+  const access = jobAccSnap.docs.map((x) => x.data()).filter((a) => a.active !== false)
+    .map((a) => ({ accessConditionId: a.accessConditionId, quantity: Math.max(1, num(a.quantity) || 1) }));
+  const jr = job.route || {};
+
+  let priced;
+  try {
+    priced = computeQuote({
+      equipment, access,
+      route: { roundTripMiles: num(jr.roundTripMiles), outboundMinutes: num(jr.outboundMinutes), returnMinutes: num(jr.returnMinutes) },
+      pickupType, equipmentTypes, accessConditions, settings,
+    });
+  } catch (err) {
+    throw new HttpsError("failed-precondition", `Could not re-quote this job: ${err.message}`);
+  }
+
+  // A confirmed appointment that gets longer must still fit the schedule.
+  let clashes = [];
+  if (job.status === "scheduled" && job.scheduledAt && priced.durationMinutes > num(job.durationMinutes)) {
+    const { overlaps, reasons } = await assertSchedulable(
+      job.scheduledAt.toDate(), priced.durationMinutes, jobId, Boolean(data.overrideSchedule),
+      Boolean(actor.permissions?.canOverrideConflict));
+    clashes = [...overlaps, ...reasons];
+    if (clashes.length && !data.preview) {
+      requirePermission(actor, "canOverrideConflict",
+        `This change makes the appointment longer and it would conflict: ${clashes.join(", ")}.`);
+    }
+  }
+
+  const before = { finalTotal: num(job.finalTotal), durationMinutes: num(job.durationMinutes), pricing: job.pricing || {} };
+  const after = { finalTotal: priced.finalTotal, durationMinutes: priced.durationMinutes, pricing: priced.pricing };
+  const detailsReset = identityChanged;
+  if (data.preview) return { preview: true, before, after, clashes, detailsReset };
+
+  const buildRows = lines.filter((r) => r.buildRequired === true);
+  const allItemsBuilt = buildRows.length === 0 || buildRows.every((r) => r.buildComplete === true);
+  const nm = (t, c) => `${c === "new" ? "New" : "Used"} ${(equipmentTypes[t] || {}).name || t}`;
+
+  const batch = d.batch();
+  batch.update(targetDoc.ref, lineUpdate);
+  const jobUpdate = {
+    pricing: priced.pricing, finalTotal: priced.finalTotal,
+    durationMinutes: priced.durationMinutes, crewSize: priced.crewSize,
+    hasBuildItems: buildRows.length > 0, allItemsBuilt,
+    updatedBy: actorLabel(actor), updatedAt: now,
+  };
+  if (detailsReset) jobUpdate.detailsStatus = "needed";
+  batch.update(jobRef, jobUpdate);
+  batch.set(d.doc(`gpJobs/${jobId}/history/${newId("HIS")}`), {
+    eventType: "Item Changed",
+    description: `Changed ${oldQty > 1 ? `${oldQty}× ` : ""}${nm(line.equipmentTypeId, oldCond)} → ${newQty > 1 ? `${newQty}× ` : ""}${nm(newType, newCond)}. ` +
+      `Quote $${before.finalTotal.toFixed(2)} → $${after.finalTotal.toFixed(2)}.` +
+      (detailsReset ? " Model/photo details need to be re-entered." : "") +
+      (clashes.length ? ` Manager override: overlaps ${clashes.join(", ")}.` : ""),
+    previousValue: String(before.finalTotal), newValue: String(after.finalTotal),
+    performedBy: actorLabel(actor), performedAt: now, source: "GamePlan App",
+  });
+  await batch.commit();
+
+  return { jobId, before, after, detailsReset };
+});
+
 // ------------------------------------------------------------- removeJobItem
 // Manager/Admin: take one item off an open job (e.g. an employee entered two
 // items but there is only one). The item is soft-removed (active:false, kept

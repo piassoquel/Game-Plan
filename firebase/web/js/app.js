@@ -1,6 +1,6 @@
-import { GamePlanApi } from "./gameplan-api.js?v=fb30";
-import { auth, signInWithGoogle, signOutOfGoogle, onAuthStateChanged } from "./firebase-app.js?v=fb30";
-import { computeQuote, quoteBreakout } from "./pricing.mjs?v=fb30";
+import { GamePlanApi } from "./gameplan-api.js?v=fb31";
+import { auth, signInWithGoogle, signOutOfGoogle, onAuthStateChanged } from "./firebase-app.js?v=fb31";
+import { computeQuote, quoteBreakout } from "./pricing.mjs?v=fb31";
 
 // The build this page is running — taken from the ?v= on its own URL, so it can
 // never disagree with the code actually loaded.
@@ -1648,10 +1648,109 @@ function equipmentDetailMarkup(job, item) {
   return card + removeItemControl(job, item);
 }
 
-// Manager/Admin only, open jobs only, and never the last item on a job.
+// Manager/Admin only, open jobs only. Remove is never offered for the last item.
 function removeItemControl(job, item) {
-  if (!isManager() || !["Tentative", "Scheduled"].includes(job.status) || (job.equipment || []).length < 2) return "";
-  return `<button type="button" class="remove-item-link" data-remove-item="${esc(item.id)}" data-job-id="${esc(job.id)}">Remove this item</button>`;
+  if (!isManager() || !["Tentative", "Scheduled"].includes(job.status)) return "";
+  const canRemove = (job.equipment || []).length >= 2;
+  return `<div class="item-admin-links"><button type="button" class="change-item-link" data-change-item="${esc(item.id)}" data-job-id="${esc(job.id)}">Change this item</button>${canRemove ? `<button type="button" class="remove-item-link" data-remove-item="${esc(item.id)}" data-job-id="${esc(job.id)}">Remove this item</button>` : ""}</div>`;
+}
+
+async function openChangeItem(jobId, itemId) {
+  const job = state.jobs.find(j => String(j.id) === String(jobId));
+  const item = job?.equipment?.find(e => String(e.id) === String(itemId));
+  if (!job || !item) return;
+  let pinToken = "";
+  try {
+    pinToken = await requestManagerApproval("Manager approval is required to change an item on a job.");
+  } catch (_) { return; }
+
+  const pickupOnly = item.pickupRequired === true && item.deliveryRequired === false;
+  const orig = {
+    equipmentTypeId: item.equipmentTypeId,
+    condition: String(item.condition || "").toLowerCase() === "new" ? "new" : "used",
+    quantity: Math.max(1, Number(item.quantity) || 1)
+  };
+  const sel = { ...orig };
+  const money = v => `$${Number(v || 0).toFixed(2)}`;
+  const types = (state.equipmentTypes || []).filter(t => t.active !== false);
+  let seq = 0, clashes = [];
+
+  document.querySelector("#changeItemSheet")?.remove();
+  const sheet = document.createElement("section");
+  sheet.id = "changeItemSheet";
+  sheet.className = "ux-sheet-backdrop open add-pickup-sheet";
+  sheet.innerHTML = `<section class="ux-sheet" role="dialog" aria-modal="true" aria-labelledby="changeItemTitle">
+    <div class="ux-sheet-handle"></div>
+    <small>CHANGE ITEM · ${esc(job.number)}</small>
+    <h3 id="changeItemTitle">${pickupOnly ? "Change pickup item" : "Change delivery item"}</h3>
+    <label class="details-field"><span>Equipment</span><select data-field="type">${types.map(t => `<option value="${esc(t.id)}" ${t.id === sel.equipmentTypeId ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select></label>
+    ${pickupOnly ? `<p class="ux-helper">Pickup items are always the customer's used equipment.</p>` : `<div class="add-pickup-purpose" role="radiogroup" aria-label="Condition">
+      ${["new", "used"].map(c => `<button type="button" class="pickup-purpose-choice ${c === "new" ? "trade-in" : "disposal"}" data-cond="${c}"><b>${c === "new" ? "New" : "Used"}</b><small>${c === "new" ? "In-box, built before delivery" : "Customer's pre-owned item"}</small></button>`).join("")}
+    </div>`}
+    <div class="add-pickup-row"><span>Quantity</span><div class="add-pickup-qty"><button type="button" data-dec aria-label="Fewer">−</button><b data-qty>${sel.quantity}</b><button type="button" data-inc aria-label="More">+</button></div></div>
+    <div class="add-pickup-quote" data-quote>Change something to see the updated quote.</div>
+    <div class="complete-details-error" data-error></div>
+    <button type="button" class="button primary-action" data-confirm disabled>Save Change &amp; Update Quote</button>
+    <button type="button" class="button neutral" data-cancel>Cancel</button>
+  </section>`;
+  document.body.appendChild(sheet);
+  const quoteBox = sheet.querySelector("[data-quote]");
+  const errorBox = sheet.querySelector("[data-error]");
+  const confirmBtn = sheet.querySelector("[data-confirm]");
+  const changed = () => sel.equipmentTypeId !== orig.equipmentTypeId || sel.condition !== orig.condition || sel.quantity !== orig.quantity;
+  const markCond = () => sheet.querySelectorAll("[data-cond]").forEach(b => b.classList.toggle("selected", b.dataset.cond === sel.condition));
+  markCond();
+
+  async function refresh() {
+    confirmBtn.disabled = true; errorBox.textContent = ""; clashes = [];
+    if (!changed()) { quoteBox.textContent = "Change something to see the updated quote."; return; }
+    const mine = ++seq;
+    quoteBox.textContent = "Calculating the updated quote…";
+    try {
+      const r = await api.changeJobItem(job.id, item.id, sel, { preview: true }, pinToken);
+      if (mine !== seq) return;
+      clashes = r.clashes || [];
+      const diff = r.after.finalTotal - r.before.finalTotal;
+      quoteBox.innerHTML = `<div class="detail-line"><span>Current quote</span><strong>${money(r.before.finalTotal)}</strong></div>
+        <div class="detail-line add-pickup-total"><span>Updated quote</span><strong>${money(r.after.finalTotal)} <em>${diff >= 0 ? "+" : "−"}${money(Math.abs(diff))}</em></strong></div>
+        <div class="detail-line"><span>Appointment length</span><strong>${esc(formatEstimatedDuration(r.before.durationMinutes))} → ${esc(formatEstimatedDuration(r.after.durationMinutes))}</strong></div>
+        ${r.detailsReset ? `<div class="job-conflict-banner"><strong>Model & photo will be cleared</strong><span>The job goes back to "equipment details needed" so the new item's model can be entered.</span></div>` : ""}
+        ${clashes.length ? `<div class="job-conflict-banner"><strong>⚠ Longer appointment overlaps</strong><span>${esc(clashes.join(", "))}. A manager can still make this change.</span></div>` : ""}`;
+      confirmBtn.disabled = false;
+    } catch (error) {
+      if (mine !== seq) return;
+      quoteBox.textContent = "";
+      errorBox.textContent = error.message || "The updated quote could not be calculated.";
+    }
+  }
+
+  sheet.querySelector('[data-field="type"]').onchange = e => { sel.equipmentTypeId = e.target.value; refresh(); };
+  sheet.querySelectorAll("[data-cond]").forEach(b => b.onclick = () => { sel.condition = b.dataset.cond; markCond(); refresh(); });
+  const qtyOut = sheet.querySelector("[data-qty]");
+  const setQty = q => { sel.quantity = Math.max(1, Math.min(20, q)); qtyOut.textContent = sel.quantity; refresh(); };
+  sheet.querySelector("[data-inc]").onclick = () => setQty(sel.quantity + 1);
+  sheet.querySelector("[data-dec]").onclick = () => setQty(sel.quantity - 1);
+  sheet.querySelector("[data-cancel]").onclick = () => sheet.remove();
+  sheet.addEventListener("click", e => { if (e.target === sheet) sheet.remove(); });
+
+  confirmBtn.onclick = async () => {
+    confirmBtn.disabled = true; confirmBtn.textContent = "Saving…"; errorBox.textContent = "";
+    try {
+      const res = await api.changeJobItem(job.id, item.id, sel, { overrideSchedule: clashes.length > 0 }, pinToken);
+      sheet.remove();
+      const fresh = await api.getJob(job.id);
+      const index = state.jobs.findIndex(j => String(j.id) === String(job.id));
+      if (index >= 0) state.jobs[index] = fresh; else state.jobs.push(fresh);
+      persistOptimisticJobs();
+      go(location.hash.slice(1) || "today");
+      await openJob(job.id);
+      toast(`✓ Item changed. Quote ${money(res.before.finalTotal)} → ${money(res.after.finalTotal)}.${res.detailsReset ? " Enter the new item's model next." : ""}`);
+    } catch (error) {
+      console.error(error);
+      errorBox.textContent = error.message || "The item could not be changed.";
+      confirmBtn.disabled = false; confirmBtn.textContent = "Save Change & Update Quote";
+    }
+  };
 }
 
 async function openRemoveItem(jobId, itemId) {
@@ -2935,6 +3034,7 @@ function bindDynamic() {
   document.querySelectorAll("[data-complete-details]").forEach(el => el.onclick = () => openCompleteDetails(el.dataset.completeDetails));
   document.querySelectorAll("[data-add-pickup]").forEach(el => el.onclick = () => openAddPickup(el.dataset.addPickup));
   document.querySelectorAll("[data-remove-item]").forEach(el => el.onclick = () => openRemoveItem(el.dataset.jobId, el.dataset.removeItem));
+  document.querySelectorAll("[data-change-item]").forEach(el => el.onclick = () => openChangeItem(el.dataset.jobId, el.dataset.changeItem));
   view.querySelector("[data-hard-refresh-cms]")?.addEventListener("click",hardRefreshCms);
   view.querySelector("[data-sync-pickup-queue]")?.addEventListener("click",syncPendingPickups);
   view.querySelector("[data-check-update]")?.addEventListener("click",()=>checkForAppUpdate({manual:true}));

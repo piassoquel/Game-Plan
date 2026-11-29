@@ -141,3 +141,15 @@ test("quote breakout lines always add up to the total", async () => {
   assert.deepEqual(t.lines.map((l) => [l.label, l.amount]), [["Delivery", 110]]);
   assert.equal(quoteBreakout({ total: 80, disposalCharge: 50, hasDelivery: false }).lines[0].label, "Pickup service");
 });
+
+test("changing a delivery item from used to new swaps the used-delivery charge for assembly", () => {
+  const base = { access: [], route: { roundTripMiles: 10, outboundMinutes: 12, returnMinutes: 12 }, equipmentTypes: EQUIPMENT_TYPES, accessConditions: ACCESS_CONDITIONS, settings: SETTINGS, pickupType: null };
+  const used = computeQuote({ ...base, equipment: [{ equipmentTypeId: "EQP-TREAD", condition: "used", quantity: 1, deliveryRequired: true, pickupRequired: false, fulfillmentConditionId: "NIB" }] });
+  const fresh = computeQuote({ ...base, equipment: [{ equipmentTypeId: "EQP-TREAD", condition: "new", quantity: 1, deliveryRequired: true, pickupRequired: false, fulfillmentConditionId: "NIB" }] });
+  assert.equal(used.pricing.usedItemDeliveryCharge, 20);
+  assert.equal(used.pricing.assemblyCharge, 0);
+  assert.equal(used.hasBuildItems, false);
+  assert.equal(fresh.pricing.usedItemDeliveryCharge, 0);
+  assert.equal(fresh.pricing.assemblyCharge, 50);
+  assert.equal(fresh.hasBuildItems, true);
+});

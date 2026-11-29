@@ -7,8 +7,8 @@
 import {
   collection, query, where, getDocs, doc, getDoc,
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
-import { db, auth, functions, httpsCallable } from "./firebase-app.js?v=fb30";
-import { enqueue, flush, count, looksOffline } from "./offline-queue.js?v=fb30";
+import { db, auth, functions, httpsCallable } from "./firebase-app.js?v=fb31";
+import { enqueue, flush, count, looksOffline } from "./offline-queue.js?v=fb31";
 
 const call = (name) => httpsCallable(functions, name);
 
@@ -240,6 +240,13 @@ export class GamePlanApi {
 
   async updateJobDetails(jobId, equipment, pickupType = "", pickupNotes = "", pinToken = "") {
     return offlineWrite("updateJobDetails", { jobId, equipment, pickupType, pickupNotes, pinToken });
+  }
+
+  // Manager/Admin: change an item's type / New-Used / quantity on an open job and
+  // re-quote it. `preview` returns the new quote without saving. Online only.
+  async changeJobItem(jobId, jobEquipmentId, changes, { preview = false, overrideSchedule = false } = {}, pinToken = "") {
+    const res = await call("changeJobItem")({ jobId, jobEquipmentId, changes, preview, overrideSchedule, pinToken });
+    return res.data;
   }
 
   // Manager/Admin: remove one item from an open job and re-quote it. `preview`
